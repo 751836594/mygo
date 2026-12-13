@@ -221,6 +221,14 @@ jobs:
       - name: Test without the inspector, as production builds
         if: runner.os == 'Linux'
         run: go test -tags mygo_noinspector ./ui .
+      # 32-bit targets (386, arm) lay styles out with smaller pointers
+      # (internal/styleattr/units32.go): ui starts there, and its styles
+      # merge, intern and hash, on 386, which the runner runs as it is.
+      - name: Test styles on a 32-bit target
+        if: runner.os == 'Linux'
+        env:
+          GOARCH: '386'
+        run: go test -run '^TestStyle' ./ui ./style
       # Runners have no GPU, so go test ./... skipped the Vulkan renderer's
       # tests: MYGO_GPU=1 runs them on Mesa's lavapipe.
       - name: Test the Vulkan renderer on the CPU
@@ -309,6 +317,18 @@ jobs:
           go vet ./...
           # Production builds leave the inspector of native UI out.
           go vet -tags mygo_noinspector ./...
+      # Native-UI-only apps on macOS and Linux can leave the web view out.
+      - name: Build without a webview
+        if: matrix.goos == 'darwin' || matrix.goos == 'linux'
+        env:
+          GOOS: ${{ matrix.goos }}
+        run: |
+          go vet -tags mygo_nowebview ./internal/$GOOS/... . ./ui/...
+          go build -tags mygo_nowebview -o "$RUNNER_TEMP/nowebview" ./examples/counter-native
+          if grep -qaE 'WebKit\.framework|libwebkitgtk|libjavascriptcoregtk' "$RUNNER_TEMP/nowebview"; then
+            echo "a mygo_nowebview build still loads the web engine" >&2
+            exit 1
+          fi
       # Native-UI-only Windows apps can leave WebView2 out, with the
       # strings antivirus heuristics flag.
       - name: Build without WebView2
@@ -487,6 +507,19 @@ jobs:
         if: startsWith(matrix.platform, 'android')
         with:
           packages: platform-tools platforms;android-36 ndk;27.1.12297006 cmake;3.22.1
+      # Maven Central often refuses the Linux runners (429 Too Many
+      # Requests), which fails the build: Gradle takes the modules it has
+      # from here, without asking it.
+      - name: Restore Gradle's downloads
+        if: startsWith(matrix.platform, 'android') && runner.os == 'Linux'
+        id: gradle
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: gradle-${{ runner.os }}-${{ hashFiles('internal/mobile/android/**/*.gradle.kts', 'internal/mobile/android/gradle/wrapper/gradle-wrapper.properties', 'plugins/*/mygo-plugin.json') }}
+          restore-keys: gradle-${{ runner.os }}-
       - name: Build the app
         run: go run ./cmd/mygo build -platform ${{ matrix.platform }} examples/counter-native
       # What Android added after the host's minSdk, called with no check of
@@ -505,6 +538,14 @@ jobs:
           done
           deps=$(jq -r '.mobile.android.dependencies[]? // empty' plugins/*/mygo-plugin.json | sort -u | paste -sd, -)
           cd "$dir" && ./gradlew --no-daemon :mygo:lintDebug -PmygoPluginDependencies="$deps"
+      - name: Save Gradle's downloads
+        if: startsWith(matrix.platform, 'android') && runner.os == 'Linux' && steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: ${{ steps.gradle.outputs.cache-primary-key }}
 
   # Native modules on phones, which go test does not reach: the round trip
   # of every kind of value through a module's Swift on the iOS simulator
@@ -569,6 +610,16 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # Saved by the Android app's job, which needs these and more.
+      - name: Restore Gradle's downloads
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: gradle-${{ runner.os }}-${{ hashFiles('internal/mobile/android/**/*.gradle.kts', 'internal/mobile/android/gradle/wrapper/gradle-wrapper.properties', 'plugins/*/mygo-plugin.json') }}
+          restore-keys: gradle-${{ runner.os }}-
       - name: Build for Android
         if: runner.os == 'Linux'
         run: go run ./cmd/mygo build -platform android/amd64 native/internal/roundtrip/app

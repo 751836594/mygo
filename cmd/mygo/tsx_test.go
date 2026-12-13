@@ -116,7 +116,9 @@ func TestProductionTagsWithTSXPrebuilt(t *testing.T) {
 	if !strings.Contains(tags, tsxPrebuiltTag) {
 		t.Fatalf("productionTags missing %s: %q", tsxPrebuiltTag, tags)
 	}
-	if got := productionTags(true, tsxPrebuiltTag); len(got) != 0 {
-		t.Fatalf("debug build should not set production tags: %v", got)
+	// A debug build still loads the prebuilt bytecode, without the
+	// production tags.
+	if got := strings.Join(productionTags(true, tsxPrebuiltTag), " "); got != "-tags "+tsxPrebuiltTag {
+		t.Fatalf("debug build tags = %q, want only %s", got, tsxPrebuiltTag)
 	}
 }
