@@ -108,7 +108,7 @@ func (ed *editor) mount(c *ui.Context, st *State, buf *Buffer, opts func() optio
 		ed.mountParts(c)
 	})
 	root.Placer(ed)
-	ed.unwatch = buf.watch(ed.watchBuffer)
+	ed.unwatch = buf.watch(ed.watchBuffer(c))
 	ui.OnCleanup(func() {
 		if ed.mounts == mount {
 			ed.detach()
@@ -133,7 +133,7 @@ func (ed *editor) setBuffer(buf *Buffer) {
 	ed.view.setBuffer(buf)
 	ed.sync()
 	if ed.c != nil && buf != nil {
-		ed.unwatch = buf.watch(ed.watchBuffer)
+		ed.unwatch = buf.watch(ed.watchBuffer(ed.c))
 	}
 }
 
@@ -149,28 +149,30 @@ func (ed *editor) detach() {
 	ed.rows = nil
 }
 
-// watchBuffer hears of the buffer's edits, from any goroutine, and of
-// what its highlighter found: the editor follows them in the next frame.
-func (ed *editor) watchBuffer(edit bool) {
-	c := ed.c
-	if c == nil {
-		return
+// watchBuffer returns the watcher of the editor mounted in c, which
+// hears of the buffer's edits, from any goroutine, and of what its
+// highlighter found: the editor follows them in the next frame. It
+// holds c, as the editor's fields are the window's alone: a watcher the
+// buffer calls as the editor detaches posts to a mount gone, which it
+// leaves.
+func (ed *editor) watchBuffer(c *ui.Context) func(edit bool) {
+	return func(edit bool) {
+		c.Post(func() {
+			if ed.c != c {
+				return
+			}
+			if edit && ed.view.buf != nil && ed.view.version == ed.view.buf.Version() {
+				// The editor's own edit, which it follows already.
+				return
+			}
+			if !edit {
+				// The highlighter found tokens anew: brackets may be in
+				// strings now, or out of them.
+				ed.view.depths = bracketDepths{}
+			}
+			ed.update()
+		})
 	}
-	c.Post(func() {
-		if ed.c == nil {
-			return
-		}
-		if edit && ed.view.buf != nil && ed.view.version == ed.view.buf.Version() {
-			// The editor's own edit, which it follows already.
-			return
-		}
-		if !edit {
-			// The highlighter found tokens anew: brackets may be in
-			// strings now, or out of them.
-			ed.view.depths = bracketDepths{}
-		}
-		ed.update()
-	})
 }
 
 // update has the editor show its state in the next frame: it places its
