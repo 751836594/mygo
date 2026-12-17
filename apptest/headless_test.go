@@ -204,14 +204,24 @@ func TestInstallHeadlessAutomation(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	waited := false
 	t.Cleanup(func() {
-		if cmd.ProcessState == nil && cmd.Process != nil {
+		if !waited {
 			_ = cmd.Process.Kill()
+			<-exited
 		}
 	})
 
 	var conn net.Conn
 	wait.Until(t, "automation socket to accept", func() bool {
+		select {
+		case err := <-exited:
+			waited = true
+			t.Fatalf("headless process exited early: %v\noutput:\n%s", err, out.String())
+		default:
+		}
 		c, err := net.Dial("unix", sock)
 		if err != nil {
 			return false
@@ -276,7 +286,9 @@ func TestInstallHeadlessAutomation(t *testing.T) {
 	cli.call("act", map[string]any{"key": "quit", "action": "press"})
 	conn.Close()
 
-	if err := cmd.Wait(); err != nil {
+	err = <-exited
+	waited = true
+	if err != nil {
 		t.Fatalf("headless process exited with error: %v\noutput:\n%s", err, out.String())
 	}
 }
