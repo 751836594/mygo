@@ -2,6 +2,7 @@ package svg
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"strings"
 )
@@ -28,9 +29,19 @@ const (
 
 // sheet is the rules of a document's style sheets.
 type sheet struct {
-	rules []rule
+	rules     []rule
+	keyframes []keyframe
 	// scheme is true when a rule depends on prefers-color-scheme.
 	scheme bool
+}
+
+// keyframe is the start (0% / from) and end (100% / to) declarations of
+// a @keyframes rule, in media.
+type keyframe struct {
+	name  string
+	from  []decl
+	to    []decl
+	media uint8
 }
 
 // parseSheets parses the style sheets of a document.
@@ -71,6 +82,15 @@ func cascade(root *elem, sh *sheet, dark bool, rep *report) {
 			byTag[s.tag] = append(byTag[s.tag], i)
 		default:
 			anyElem = append(anyElem, i)
+		}
+	}
+	var keyframes map[string]*keyframe
+	for i := range sh.keyframes {
+		if sh.keyframes[i].media&want != 0 {
+			if keyframes == nil {
+				keyframes = map[string]*keyframe{}
+			}
+			keyframes[sh.keyframes[i].name] = &sh.keyframes[i]
 		}
 	}
 	var matched []int
@@ -126,6 +146,7 @@ func cascade(root *elem, sh *sheet, dark bool, rep *report) {
 			decls = append(decls, parseDecls(s, rep)...)
 		}
 		e.vars = customProps(e.vars, decls)
+		var anim animSpec
 		for _, d := range decls {
 			if strings.HasPrefix(d.name, "--") {
 				continue
@@ -138,7 +159,28 @@ func cascade(root *elem, sh *sheet, dark bool, rep *report) {
 				}
 				d.value = strings.TrimSpace(v)
 			}
+			if animProps[d.name] {
+				if len(keyframes) > 0 {
+					anim.apply(d.name, d.value)
+				}
+				continue
+			}
 			e.props = append(e.props, d)
+		}
+		if len(anim.names) > 0 {
+			for _, d := range anim.settled(keyframes, rep) {
+				if strings.HasPrefix(d.name, "--") || animProps[d.name] {
+					continue
+				}
+				if strings.Contains(d.value, "var(") {
+					v, ok := substitute(d.value, e.vars, 0)
+					if !ok {
+						v = "unset"
+					}
+					d.value = strings.TrimSpace(v)
+				}
+				e.props = append(e.props, d)
+			}
 		}
 	})
 }
@@ -388,7 +430,12 @@ func (sh *sheet) parse(s string, media uint8, rep *report) {
 				if m := sh.media(stripComments(s[len("@media"):i]), rep); m&media != 0 {
 					sh.parse(strings.TrimSuffix(s[i+1:end], "}"), m&media, rep)
 				}
-			case "font-face", "keyframes", "supports", "layer", "container", "property":
+			case "keyframes", "-webkit-keyframes":
+				kfName := strings.Trim(strings.TrimSpace(stripComments(s[1+len(name):i])), `"'`)
+				if kfName != "" && len(sh.keyframes) < maxRules {
+					sh.parseKeyframes(kfName, strings.TrimSuffix(s[i+1:end], "}"), media, rep)
+				}
+			case "font-face", "supports", "layer", "container", "property":
 				rep.add("@" + name)
 			}
 			s = s[end:]
@@ -599,10 +646,13 @@ func parseDecls(s string, rep *report) []decl {
 			continue
 		}
 		name = strings.ToLower(name)
+		if rest, ok := strings.CutPrefix(name, "-webkit-"); ok && animProps[rest] {
+			name = rest
+		}
 		switch {
-		case properties[name] && value != "":
+		case (properties[name] || animProps[name]) && value != "":
 			out = append(out, decl{name, value})
-		case unsupportedProps[name] || name == "transform":
+		case unsupportedProps[name]:
 			reportProp(name, value, rep)
 		}
 	}
@@ -628,6 +678,330 @@ func splitDecls(s string) []string {
 		}
 	}
 	return append(out, s[start:])
+}
+
+// animProps are the CSS animation properties used to resolve the settled
+// keyframe declarations of finite animations.
+var animProps = map[string]bool{
+	"animation":                 true,
+	"animation-name":            true,
+	"animation-fill-mode":       true,
+	"animation-iteration-count": true,
+	"animation-direction":       true,
+	"animation-play-state":      true,
+}
+
+// parseKeyframes parses the body of a @keyframes rule, keeping its 0%/from
+// and 100%/to declarations.
+func (sh *sheet) parseKeyframes(name, s string, media uint8, rep *report) {
+	kf := keyframe{name: name, media: media}
+	for {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			break
+		}
+		if strings.HasPrefix(s, "/*") {
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				break
+			}
+			s = s[end+4:]
+			continue
+		}
+		open := strings.IndexByte(s, '{')
+		if open < 0 {
+			break
+		}
+		end := blockEnd(s, open)
+		sel := stripComments(s[:open])
+		body := stripComments(strings.TrimSuffix(s[open+1:end], "}"))
+		var hasFrom, hasTo bool
+		for part := range strings.SplitSeq(sel, ",") {
+			switch p := strings.ToLower(strings.TrimSpace(part)); p {
+			case "from":
+				hasFrom = true
+			case "to":
+				hasTo = true
+			default:
+				if before, ok := strings.CutSuffix(p, "%"); ok {
+					if n, ok := parseNumber(before); ok {
+						if n == 0 {
+							hasFrom = true
+						} else if n == 100 {
+							hasTo = true
+						}
+					}
+				}
+			}
+		}
+		if hasFrom || hasTo {
+			decls := parseDecls(body, rep)
+			if hasFrom {
+				kf.from = append(kf.from, decls...)
+			}
+			if hasTo {
+				kf.to = append(kf.to, decls...)
+			}
+		}
+		s = s[end:]
+	}
+	sh.keyframes = append(sh.keyframes, kf)
+}
+
+// animSpec holds the animation properties accumulated for one element.
+type animSpec struct {
+	names      []string
+	fillModes  []string
+	iterations []float64 // negative means infinite
+	directions []string
+	playStates []string
+}
+
+func (a *animSpec) apply(prop, value string) {
+	if value == "initial" || value == "unset" {
+		switch prop {
+		case "animation":
+			*a = animSpec{}
+		case "animation-name":
+			a.names = nil
+		case "animation-fill-mode":
+			a.fillModes = nil
+		case "animation-iteration-count":
+			a.iterations = nil
+		case "animation-direction":
+			a.directions = nil
+		case "animation-play-state":
+			a.playStates = nil
+		}
+		return
+	}
+	switch prop {
+	case "animation":
+		*a = animSpec{}
+		for _, item := range splitTopComma(value) {
+			name, fill, dir, state := "none", "none", "normal", "running"
+			iter := 1.0
+			gotName := false
+			for _, tok := range splitAnimTokens(item) {
+				tl := strings.ToLower(tok)
+				switch {
+				case isCSSTimingFunc(tl) || isCSSTime(tl):
+				case tl == "infinite":
+					iter = -1
+				case tl == "normal" || tl == "reverse" || tl == "alternate" || tl == "alternate-reverse":
+					dir = tl
+				case tl == "forwards" || tl == "backwards" || tl == "both":
+					fill = tl
+				case tl == "running" || tl == "paused":
+					state = tl
+				case tl == "none":
+				default:
+					if n, ok := parseNumber(tl); ok && n >= 0 {
+						iter = n
+					} else if !gotName {
+						name = strings.Trim(tok, `"'`)
+						gotName = true
+					}
+				}
+			}
+			a.names = append(a.names, name)
+			a.fillModes = append(a.fillModes, fill)
+			a.iterations = append(a.iterations, iter)
+			a.directions = append(a.directions, dir)
+			a.playStates = append(a.playStates, state)
+		}
+	case "animation-name":
+		a.names = a.names[:0]
+		for part := range strings.SplitSeq(value, ",") {
+			a.names = append(a.names, strings.Trim(strings.TrimSpace(part), `"'`))
+		}
+	case "animation-fill-mode":
+		a.fillModes = a.fillModes[:0]
+		for part := range strings.SplitSeq(value, ",") {
+			a.fillModes = append(a.fillModes, strings.ToLower(strings.TrimSpace(part)))
+		}
+	case "animation-iteration-count":
+		a.iterations = a.iterations[:0]
+		for part := range strings.SplitSeq(value, ",") {
+			p := strings.ToLower(strings.TrimSpace(part))
+			if p == "infinite" {
+				a.iterations = append(a.iterations, -1)
+			} else if n, ok := parseNumber(p); ok && n >= 0 {
+				a.iterations = append(a.iterations, n)
+			}
+		}
+	case "animation-direction":
+		a.directions = a.directions[:0]
+		for part := range strings.SplitSeq(value, ",") {
+			a.directions = append(a.directions, strings.ToLower(strings.TrimSpace(part)))
+		}
+	case "animation-play-state":
+		a.playStates = a.playStates[:0]
+		for part := range strings.SplitSeq(value, ",") {
+			a.playStates = append(a.playStates, strings.ToLower(strings.TrimSpace(part)))
+		}
+	}
+}
+
+// settled returns the keyframe declarations in effect once the element's
+// finite animations have finished (forwards or both), or its start state
+// when paused with backwards/both.
+func (a *animSpec) settled(keyframes map[string]*keyframe, rep *report) []decl {
+	var out []decl
+	for i, name := range a.names {
+		if name == "" || strings.EqualFold(name, "none") {
+			continue
+		}
+		kf := keyframes[name]
+		if kf == nil {
+			continue
+		}
+		fill := cycleStr(a.fillModes, i, "none")
+		iter := cycleFloat(a.iterations, i, 1)
+		dir := cycleStr(a.directions, i, "normal")
+		state := cycleStr(a.playStates, i, "running")
+		var endDecls []decl
+		switch {
+		case state == "paused":
+			if fill == "backwards" || fill == "both" {
+				if dir == "reverse" || dir == "alternate-reverse" {
+					endDecls = kf.to
+				} else {
+					endDecls = kf.from
+				}
+			}
+		case iter < 0:
+			rep.add("@keyframes")
+			continue
+		case fill == "forwards" || fill == "both":
+			if iter == 0 {
+				if dir == "reverse" || dir == "alternate-reverse" {
+					endDecls = kf.to
+				} else {
+					endDecls = kf.from
+				}
+			} else {
+				even := math.Mod(math.Ceil(iter), 2) == 0
+				atStart := dir == "reverse" || dir == "alternate" && even || dir == "alternate-reverse" && !even
+				if atStart {
+					endDecls = kf.from
+				} else {
+					endDecls = kf.to
+				}
+			}
+		}
+		out = append(out, endDecls...)
+	}
+	return out
+}
+
+func cycleStr(vs []string, i int, def string) string {
+	if len(vs) == 0 {
+		return def
+	}
+	return vs[i%len(vs)]
+}
+
+func cycleFloat(vs []float64, i int, def float64) float64 {
+	if len(vs) == 0 {
+		return def
+	}
+	return vs[i%len(vs)]
+}
+
+func isCSSTimingFunc(s string) bool {
+	switch s {
+	case "ease", "ease-in", "ease-out", "ease-in-out", "linear", "step-start", "step-end":
+		return true
+	}
+	return strings.HasPrefix(s, "cubic-bezier(") || strings.HasPrefix(s, "steps(") || strings.HasPrefix(s, "linear(")
+}
+
+func isCSSTime(s string) bool {
+	if base, ok := strings.CutSuffix(s, "ms"); ok {
+		_, ok = parseNumber(base)
+		return ok
+	}
+	if base, ok := strings.CutSuffix(s, "s"); ok {
+		_, ok = parseNumber(base)
+		return ok
+	}
+	return false
+}
+
+// splitTopComma splits s at commas outside parentheses and quotes.
+func splitTopComma(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	var quote byte
+	for i := range len(s) {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth = max(depth-1, 0)
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(out, s[start:])
+}
+
+// splitAnimTokens splits an animation shorthand item on whitespace outside
+// parentheses and quotes.
+func splitAnimTokens(s string) []string {
+	var out []string
+	depth := 0
+	var quote byte
+	start := -1
+	for i := range len(s) {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch {
+		case c == '"' || c == '\'':
+			if start < 0 {
+				start = i
+			}
+			quote = c
+		case c == '(':
+			if start < 0 {
+				start = i
+			}
+			depth++
+		case c == ')':
+			depth = max(depth-1, 0)
+		case depth == 0 && isSpace(c):
+			if start >= 0 {
+				out = append(out, s[start:i])
+				start = -1
+			}
+		default:
+			if start < 0 {
+				start = i
+			}
+		}
+	}
+	if start >= 0 {
+		out = append(out, s[start:])
+	}
+	return out
 }
 
 // unsupportedProps are the properties that change what a document looks

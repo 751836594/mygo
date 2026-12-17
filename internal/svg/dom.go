@@ -159,13 +159,35 @@ func walk(e *elem, fn func(*elem)) {
 // those that draw where they are. Patterns and filters draw where
 // something refers to them: the compiler reports them there.
 var unsupportedElems = map[string]bool{
-	"image": true, "foreignObject": true, "textPath": true, "video": true, "canvas": true, "iframe": true,
+	"foreignObject": true, "textPath": true, "video": true, "canvas": true, "iframe": true,
 	"animate": true, "animateMotion": true, "animateTransform": true, "animateColor": true, "set": true,
 }
 
+// isSVGDataURI reports whether href is a data:image/svg+xml URI.
+func isSVGDataURI(href string) bool {
+	s := strings.TrimSpace(href)
+	if len(s) < 5 || !strings.EqualFold(s[:5], "data:") {
+		return false
+	}
+	meta, _, ok := strings.Cut(s[5:], ",")
+	if !ok {
+		return false
+	}
+	media, _, _ := strings.Cut(meta, ";")
+	return strings.EqualFold(strings.TrimSpace(media), "image/svg+xml")
+}
+
 // reportElems reports the elements of a document MyGo does not draw.
-func reportElems(root *elem, rep *report) {
+// When svgImages is true, inline data:image/svg+xml <image> elements are
+// handled by the compiler rather than reported here.
+func reportElems(root *elem, rep *report, svgImages bool) {
 	walk(root, func(e *elem) {
+		if e.name == "image" {
+			if !svgImages || !isSVGDataURI(e.attrs["href"]) {
+				rep.add("<image>")
+			}
+			return
+		}
 		if unsupportedElems[e.name] {
 			rep.add("<" + e.name + ">")
 		}

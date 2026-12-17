@@ -536,9 +536,9 @@ func TestParseBasic(t *testing.T) {
 			t.Errorf("ParseBasic draws differently from Parse:\n%s", src)
 		}
 	}
-	empty := basic(`<svg viewBox="0 0 24 24"><style>rect{fill:red}</style><rect width="24" height="24" fill="none"/><text y="20" font-size="20">a</text><marker id="m" viewBox="0 0 2 2"><rect width="2" height="2"/></marker><path d="M2 2H22" fill="none" marker-end="url(#m)"/></svg>`)
+	empty := basic(`<svg viewBox="0 0 24 24"><style>rect{fill:red}</style><rect width="24" height="24" fill="none"/><text y="20" font-size="20">a</text><image width="24" height="24" href="data:image/svg+xml;utf8,&lt;svg viewBox='0 0 1 1'&gt;&lt;rect width='1' height='1' fill='red'/&gt;&lt;/svg&gt;"/><marker id="m" viewBox="0 0 2 2"><rect width="2" height="2"/></marker><path d="M2 2H22" fill="none" marker-end="url(#m)"/></svg>`)
 	if alphaSum(empty) != 0 {
-		t.Errorf("ParseBasic drew text, a marker or a style sheet's rule: %v pixels", alphaSum(empty))
+		t.Errorf("ParseBasic drew text, a marker, an inline image or a style sheet's rule: %v pixels", alphaSum(empty))
 	}
 }
 
@@ -551,6 +551,7 @@ func FuzzParse(f *testing.F) {
 		`<svg><style>:root{--a:var(--b,red);--b:var(--a)} g > .c{fill:var(--a,#0f0)} @media not (prefers-color-scheme:dark){*{stroke:blue}}</style><g><rect class="c" width="9" height="9"/></g></svg>`,
 		`<svg><marker id="m" orient="auto-start-reverse" viewBox="0 0 4 4" refX="2"><path d="M0 0L4 2L0 4z" fill="context-stroke" marker-end="url(#m)"/></marker><path d="M1 1a4 4 0 1 1 8 8Z" stroke="red" marker-start="url(#m)" marker-mid="url(#m)"/></svg>`,
 		`<svg><text x="1 2" dx="3" y="9" text-anchor="middle" transform="rotate(30)" font="bold 8px serif" stroke="red">a <tspan dy="-2" xml:space="preserve"> b  </tspan>c</text></svg>`,
+		`<svg viewBox="0 0 20 20"><style>@keyframes f{from{opacity:0;transform:scale(0)}to{opacity:1;transform:rotate(-90deg)}}.a{font:600 10px sans-serif;transform-origin:10px 10px;animation:f .3s cubic-bezier(.4,0,.2,1) forwards}</style><rect class="a" width="10" height="10"/><image width="10" height="10" href="data:image/svg+xml;utf8,&lt;svg viewBox='0 0 1 1'&gt;&lt;rect width='1' height='1'/&gt;&lt;/svg&gt;"/></svg>`,
 	} {
 		f.Add([]byte(s))
 	}
@@ -961,5 +962,252 @@ func TestLetterSpacingEm(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+// recordFonts records every Font measured while drawing.
+type recordFonts struct {
+	boxFonts
+	got *[]Font
+}
+
+func (f recordFonts) Measure(s string, ft Font) (float64, float64, float64) {
+	*f.got = append(*f.got, ft)
+	return f.boxFonts.Measure(s, ft)
+}
+
+func TestFontShorthand(t *testing.T) {
+	for _, tc := range []struct {
+		decl   string
+		size   float64
+		weight int
+		italic bool
+		family string
+	}{
+		{`font: 600 18px 'Segoe UI', Ubuntu, Sans-Serif`, 18, 600, false, `'Segoe UI', Ubuntu, Sans-Serif`},
+		{`font: 800 24px/1.4 'Segoe UI', sans-serif`, 24, 800, false, `'Segoe UI', sans-serif`},
+		{`font: italic 700 12px / 18px Georgia, serif`, 12, 700, true, `Georgia, serif`},
+		{`font: italic 600 14px /1.5 monospace`, 14, 600, true, `monospace`},
+		{`font: 500 16px/ 20px sans-serif`, 16, 500, false, `sans-serif`},
+		{`font: 600 normal 18px sans-serif`, 18, 600, false, `sans-serif`},
+		{`font: bold 1.5em sans-serif`, 30, 700, false, `sans-serif`},
+		{`font: small sans-serif`, 13, 400, false, `sans-serif`},
+		{`font: 600 10px sans-serif`, 10, 600, false, `sans-serif`},
+	} {
+		var fonts []Font
+		drawWith(t, `<svg viewBox="0 0 100 100"><g font-size="20"><text x="0" y="50" style="`+tc.decl+`">a</text></g></svg>`, 100, 100, Options{Fonts: recordFonts{got: &fonts}})
+		if len(fonts) != 1 {
+			t.Fatalf("%s: measured %d runs, want 1", tc.decl, len(fonts))
+		}
+		got := fonts[0]
+		if got.Size != tc.size || got.Weight != tc.weight || got.Italic != tc.italic || got.Family != tc.family {
+			t.Errorf("%s: got %+v, want size=%v weight=%d italic=%v family=%q", tc.decl, got, tc.size, tc.weight, tc.italic, tc.family)
+		}
+	}
+	// The diagram fixture uses "font: 600 10px sans-serif" and must lay out at 10px, not 600px.
+	var fonts []Font
+	drawWith(t, diagram, 100, 40, Options{Fonts: recordFonts{got: &fonts}})
+	if len(fonts) != 2 || fonts[0].Size != 10 || fonts[0].Weight != 600 || fonts[0].Family != "sans-serif" {
+		t.Errorf("diagram fonts: %+v", fonts)
+	}
+}
+
+func TestInlineSVGImage(t *testing.T) {
+	// Base64-encoded inline SVG inside <image>, like Shields.io badge logos.
+	// <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#00f"/></svg>
+	const blueB64 = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMCAxMCI+PHJlY3Qgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIiBmaWxsPSIjMDBmIi8+PC9zdmc+"
+	src := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+		<g fill="#f00">
+			<image x="5" y="5" width="10" height="10" href="data:image/svg+xml;base64,` + blueB64 + `"/>
+			<image x="20" y="5" width="10" height="10" xlink:href="data:image/svg+xml;utf8,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'&gt;&lt;rect width='100%' height='100%' fill='%230f0'/&gt;&lt;/svg&gt;"/>
+		</g>
+	</svg>`
+	d, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := d.Unsupported(); len(u) != 0 {
+		t.Errorf("inline SVG <image> reported unsupported: %q", u)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 40, 20))
+	d.Draw(img, Options{Current: red})
+	if c := at(img, 10, 10); c != (color.RGBA{0, 0, 255, 255}) {
+		t.Errorf("base64 <image>: %v, want blue", c)
+	}
+	if c := at(img, 25, 10); c != (color.RGBA{0, 255, 0, 255}) {
+		t.Errorf("url-encoded <image>: %v, want green", c)
+	}
+	if at(img, 2, 10).A != 0 || at(img, 17, 10).A != 0 || at(img, 35, 10).A != 0 {
+		t.Errorf("outside <image> viewports drew pixels")
+	}
+
+	// Embedded SVG is isolated from outer fill/currentColor and clipped to its viewport.
+	iso := draw(t, `<svg viewBox="0 0 20 20"><g fill="#f00" color="#f00">
+		<image x="5" y="5" width="10" height="10" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2010%2010%22%3E%3Crect%20x%3D%22-5%22%20y%3D%22-5%22%20width%3D%2220%22%20height%3D%2220%22%20fill%3D%22currentColor%22%2F%3E%3C%2Fsvg%3E"/>
+	</g></svg>`, 20, 20)
+	if c := at(iso, 10, 10); c != (color.RGBA{0, 0, 0, 255}) {
+		t.Errorf("isolated <image> currentColor: %v, want black", c)
+	}
+	if at(iso, 2, 10).A != 0 || at(iso, 18, 10).A != 0 {
+		t.Error("<image> drew outside its viewport")
+	}
+
+	// Embedded SVG with prefers-color-scheme propagates UsesColorScheme.
+	themed := `<svg viewBox="0 0 10 10"><image width="10" height="10" href="data:image/svg+xml;utf8,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'&gt;&lt;style&gt;rect{fill:%23fff}@media(prefers-color-scheme:dark){rect{fill:%23000}}&lt;/style&gt;&lt;rect width='10' height='10'/&gt;&lt;/svg&gt;"/></svg>`
+	td, err := Parse([]byte(themed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !td.UsesColorScheme() {
+		t.Error("embedded SVG with prefers-color-scheme did not set UsesColorScheme")
+	}
+	light := drawWith(t, themed, 10, 10, Options{})
+	dark := drawWith(t, themed, 10, 10, Options{Dark: true})
+	if at(light, 5, 5) != (color.RGBA{255, 255, 255, 255}) || at(dark, 5, 5) != (color.RGBA{0, 0, 0, 255}) {
+		t.Errorf("themed <image>: light %v, dark %v", at(light, 5, 5), at(dark, 5, 5))
+	}
+
+	// External, raster, and invalid data-URI <image> elements remain unsupported.
+	for _, href := range []string{
+		"logo.png",
+		"data:image/png;base64,iVBORw0KGgo=",
+		"data:image/svg+xml;base64,not-valid-base64!!!",
+		"data:image/svg+xml;utf8,&lt;not-svg/&gt;",
+	} {
+		d, err := Parse([]byte(`<svg viewBox="0 0 10 10"><image width="10" height="10" href="` + href + `"/></svg>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(d.Unsupported(), "<image>") {
+			t.Errorf("href %q: Unsupported() = %q, want <image>", href, d.Unsupported())
+		}
+	}
+}
+
+func TestKeyframesSettled(t *testing.T) {
+	// Issue #3935 repro plus stroke-dashoffset, animation-delay override,
+	// both/forwards/reverse/alternate/longhands, and var() in @keyframes.
+	src := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 70 10">
+		<style>
+			:root { --done: #00f; }
+			@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+			@keyframes paint { 0% { fill: #f00; } 100% { fill: var(--done); } }
+			@keyframes dash { from { stroke-dashoffset: 10; } to { stroke-dashoffset: 0; } }
+			.fwd { opacity: 0; fill: #0f0; animation: fadeIn 0.3s ease-in-out forwards; }
+			.both { opacity: 0; fill: #0f0; animation: fadeIn 0.3s cubic-bezier(0.4, 0, 0.2, 1) both; }
+			.none { opacity: 0; fill: #0f0; animation: fadeIn 0.3s ease-in-out; }
+			.rev { fill: #000; animation: paint 0.3s reverse forwards; }
+			.alt2 { fill: #000; animation: paint 0.3s 2 alternate forwards; }
+			.longhand { fill: #000; animation-name: paint; animation-duration: 0.3s; animation-fill-mode: forwards; }
+			.line { stroke: #00f; stroke-width: 10; stroke-dasharray: 10; stroke-dashoffset: 10; animation: dash 1s forwards ease-in-out; }
+		</style>
+		<rect class="fwd" style="animation-delay: 450ms" x="0" width="10" height="10"/>
+		<rect class="both" x="10" width="10" height="10"/>
+		<rect class="none" x="20" width="10" height="10"/>
+		<rect class="rev" x="30" width="10" height="10"/>
+		<rect class="alt2" x="40" width="10" height="10"/>
+		<rect class="longhand" x="50" width="10" height="10"/>
+		<line class="line" x1="60" y1="5" x2="70" y2="5"/>
+	</svg>`
+	d, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := d.Unsupported(); len(u) != 0 {
+		t.Errorf("settled animations reported unsupported: %q", u)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 70, 10))
+	d.Draw(img, Options{})
+	for _, tc := range []struct {
+		name string
+		x    int
+		want color.RGBA
+	}{
+		{"forwards with delay", 5, color.RGBA{0, 255, 0, 255}},
+		{"both", 15, color.RGBA{0, 255, 0, 255}},
+		{"fill-mode none stays hidden", 25, color.RGBA{0, 0, 0, 0}},
+		{"reverse settles to from", 35, color.RGBA{255, 0, 0, 255}},
+		{"2 alternate settles to from", 45, color.RGBA{255, 0, 0, 255}},
+		{"longhands with var()", 55, color.RGBA{0, 0, 255, 255}},
+		{"stroke-dashoffset settles to 0", 65, color.RGBA{0, 0, 255, 255}},
+	} {
+		if got := at(img, tc.x, 5); got != tc.want {
+			t.Errorf("%s: pixel (%d,5) = %v, want %v", tc.name, tc.x, got, tc.want)
+		}
+	}
+
+	// Infinite animations stay at base styles and report @keyframes.
+	inf, err := Parse([]byte(`<svg viewBox="0 0 10 10"><style>@keyframes spin{from{opacity:0}to{opacity:1}}rect{opacity:0;animation:spin 1s linear infinite}</style><rect width="10" height="10"/></svg>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(inf.Unsupported(), "@keyframes") {
+		t.Errorf("infinite animation: Unsupported() = %q, want @keyframes", inf.Unsupported())
+	}
+}
+
+func TestCSSTransformAndOrigin(t *testing.T) {
+	// Rotating a rect around transform-origin (-10px, 8px) by -90deg matches
+	// SVG's translate(-10, 8) rotate(-90) translate(10, -8).
+	cssSVG := `<svg viewBox="-30 -30 60 60">
+		<style>
+			.r { transform-origin: -10px 8px; transform: rotate(-90deg); fill: #00f; }
+		</style>
+		<rect class="r" x="0" y="4" width="10" height="8"/>
+	</svg>`
+	attrSVG := `<svg viewBox="-30 -30 60 60">
+		<rect x="0" y="4" width="10" height="8" fill="#00f" transform="translate(-10 8) rotate(-90) translate(10 -8)"/>
+	</svg>`
+	d, err := Parse([]byte(cssSVG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := d.Unsupported(); len(u) != 0 {
+		t.Errorf("CSS transform reported unsupported: %q", u)
+	}
+	got := draw(t, cssSVG, 60, 60)
+	want := draw(t, attrSVG, 60, 60)
+	if alphaSum(got) == 0 || !slices.Equal(got.Pix, want.Pix) {
+		t.Error("CSS transform + transform-origin does not match equivalent SVG transform")
+	}
+
+	// CSS transform overrides the SVG transform attribute, supports units/functions,
+	// and works inside settled @keyframes.
+	img := draw(t, `<svg viewBox="0 0 40 20">
+		<style>
+			@keyframes pop { from { transform: translate(25px, 5px) scale(0); } to { transform: translate(25px, 5px) scale(1); } }
+			.move { transform: translateX(10px) translateY(5px); fill: #0f0; }
+			.pop { animation: pop 0.3s forwards; fill: #00f; }
+			.clear { transform: none; fill: #f00; }
+		</style>
+		<rect class="move" transform="translate(0 0)" width="5" height="5"/>
+		<rect class="pop" width="5" height="5"/>
+		<rect class="clear" transform="translate(35 0)" x="0" y="0" width="5" height="5"/>
+	</svg>`, 40, 20)
+	if at(img, 12, 7) != (color.RGBA{0, 255, 0, 255}) {
+		t.Errorf("CSS translateX/Y override: %v", at(img, 12, 7))
+	}
+	if at(img, 27, 7) != (color.RGBA{0, 0, 255, 255}) {
+		t.Errorf("@keyframes CSS transform: %v", at(img, 27, 7))
+	}
+	if at(img, 2, 2) != (color.RGBA{255, 0, 0, 255}) || at(img, 37, 2).A != 0 {
+		t.Errorf("transform: none did not override attribute: origin=%v shifted=%v", at(img, 2, 2), at(img, 37, 2))
+	}
+
+	// transform-box: fill-box with transform-origin: center rotates around the
+	// element's own bounding box center.
+	boxRot := draw(t, `<svg viewBox="0 0 20 20">
+		<rect x="4" y="8" width="12" height="4" fill="#00f" style="transform-box: fill-box; transform-origin: center; transform: rotate(0.25turn)"/>
+	</svg>`, 20, 20)
+	boxWant := draw(t, `<svg viewBox="0 0 20 20"><rect x="8" y="4" width="4" height="12" fill="#00f"/></svg>`, 20, 20)
+	if !slices.Equal(boxRot.Pix, boxWant.Pix) {
+		t.Error("transform-box: fill-box + transform-origin: center did not rotate around the element center")
+	}
+
+	// Packed SVG negative coordinates without spaces still parse.
+	packed := draw(t, `<svg viewBox="0 0 20 20"><rect x="0" y="10" width="5" height="5" transform="translate(5-5)"/></svg>`, 20, 20)
+	packedWant := draw(t, `<svg viewBox="0 0 20 20"><rect x="5" y="5" width="5" height="5"/></svg>`, 20, 20)
+	if !slices.Equal(packed.Pix, packedWant.Pix) {
+		t.Error("packed SVG transform translate(5-5) failed")
 	}
 }

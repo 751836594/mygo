@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 )
 
 type point struct{ x, y float64 }
@@ -89,6 +90,21 @@ func boxMatrix(b box) matrix { return matrix{b.w, 0, 0, b.h, b.x, b.y} }
 // parseTransform parses a transform list, such as "translate(10 20)
 // rotate(45)". A list in error transforms nothing, as in browsers.
 func parseTransform(s string) matrix {
+	return parseTransformBox(s, 0, 0, 16)
+}
+
+type tfArg struct {
+	v    float64
+	unit string
+}
+
+// parseTransformBox parses an SVG or CSS transform list relative to a
+// reference box of size refW×refH, with em as the element's font size.
+func parseTransformBox(s string, refW, refH, em float64) matrix {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.EqualFold(s, "none") {
+		return identity
+	}
 	m := identity
 	p := scanner{s: s}
 	for {
@@ -96,12 +112,12 @@ func parseTransform(s string) matrix {
 		if p.done() {
 			return m
 		}
-		name := p.ident()
+		name := strings.ToLower(p.ident())
 		p.skipSpace()
 		if !p.eat('(') {
 			return identity
 		}
-		var a [6]float64
+		var args [6]tfArg
 		n := 0
 		for {
 			p.skipSep()
@@ -109,35 +125,219 @@ func parseTransform(s string) matrix {
 				break
 			}
 			v, ok := p.number()
-			if !ok || n == len(a) {
+			if !ok || n == len(args) {
 				return identity
 			}
-			a[n] = v
+			var unit string
+			if p.eat('%') {
+				unit = "%"
+			} else {
+				unit = strings.ToLower(p.unit())
+			}
+			args[n] = tfArg{v, unit}
 			n++
 		}
 		var t matrix
+		ok := false
 		switch {
 		case name == "matrix" && n == 6:
+			var a [6]float64
+			ok = true
+			for i := range 6 {
+				if args[i].unit != "" {
+					ok = false
+					break
+				}
+				a[i] = args[i].v
+			}
 			t = matrix(a)
 		case name == "translate" && (n == 1 || n == 2):
-			t = translate(a[0], a[1])
+			tx, okX := tfLength(args[0], refW, em)
+			ty, okY := 0.0, true
+			if n == 2 {
+				ty, okY = tfLength(args[1], refH, em)
+			}
+			t, ok = translate(tx, ty), okX && okY
+		case name == "translatex" && n == 1:
+			tx, okX := tfLength(args[0], refW, em)
+			t, ok = translate(tx, 0), okX
+		case name == "translatey" && n == 1:
+			ty, okY := tfLength(args[0], refH, em)
+			t, ok = translate(0, ty), okY
+		case name == "translate3d" && n == 3:
+			tx, okX := tfLength(args[0], refW, em)
+			ty, okY := tfLength(args[1], refH, em)
+			_, okZ := tfLength(args[2], 0, em)
+			t, ok = translate(tx, ty), okX && okY && okZ
 		case name == "scale" && n == 1:
-			t = scaling(a[0], a[0])
+			sx, okS := tfScale(args[0])
+			t, ok = scaling(sx, sx), okS
 		case name == "scale" && n == 2:
-			t = scaling(a[0], a[1])
-		case name == "rotate" && n == 1:
-			t = rotation(a[0])
+			sx, okX := tfScale(args[0])
+			sy, okY := tfScale(args[1])
+			t, ok = scaling(sx, sy), okX && okY
+		case name == "scalex" && n == 1:
+			sx, okX := tfScale(args[0])
+			t, ok = scaling(sx, 1), okX
+		case name == "scaley" && n == 1:
+			sy, okY := tfScale(args[0])
+			t, ok = scaling(1, sy), okY
+		case (name == "rotate" || name == "rotatez") && n == 1:
+			deg, okA := tfAngle(args[0])
+			t, ok = rotation(deg), okA
 		case name == "rotate" && n == 3:
-			t = translate(a[1], a[2]).mul(rotation(a[0])).mul(translate(-a[1], -a[2]))
-		case name == "skewX" && n == 1:
-			t = matrix{1, 0, math.Tan(a[0] * math.Pi / 180), 1, 0, 0}
-		case name == "skewY" && n == 1:
-			t = matrix{1, math.Tan(a[0] * math.Pi / 180), 0, 1, 0, 0}
-		default:
+			deg, okA := tfAngle(args[0])
+			cx, okX := tfLength(args[1], refW, em)
+			cy, okY := tfLength(args[2], refH, em)
+			t, ok = translate(cx, cy).mul(rotation(deg)).mul(translate(-cx, -cy)), okA && okX && okY
+		case name == "skew" && (n == 1 || n == 2):
+			ax, okX := tfAngle(args[0])
+			ay, okY := 0.0, true
+			if n == 2 {
+				ay, okY = tfAngle(args[1])
+			}
+			t, ok = matrix{1, math.Tan(ay * math.Pi / 180), math.Tan(ax * math.Pi / 180), 1, 0, 0}, okX && okY
+		case name == "skewx" && n == 1:
+			ax, okA := tfAngle(args[0])
+			t, ok = matrix{1, 0, math.Tan(ax * math.Pi / 180), 1, 0, 0}, okA
+		case name == "skewy" && n == 1:
+			ay, okA := tfAngle(args[0])
+			t, ok = matrix{1, math.Tan(ay * math.Pi / 180), 0, 1, 0, 0}, okA
+		}
+		if !ok {
 			return identity
 		}
 		m = m.mul(t)
 	}
+}
+
+func tfScale(a tfArg) (float64, bool) {
+	switch a.unit {
+	case "":
+		return a.v, true
+	case "%":
+		return a.v / 100, true
+	}
+	return 0, false
+}
+
+func tfLength(a tfArg, base, em float64) (float64, bool) {
+	switch a.unit {
+	case "", "px":
+		return a.v, true
+	case "%":
+		return a.v * base / 100, true
+	case "pt":
+		return a.v * 4 / 3, true
+	case "pc":
+		return a.v * 16, true
+	case "in":
+		return a.v * 96, true
+	case "cm":
+		return a.v * 96 / 2.54, true
+	case "mm":
+		return a.v * 96 / 25.4, true
+	case "q":
+		return a.v * 96 / 101.6, true
+	case "em":
+		return a.v * em, true
+	case "rem":
+		return a.v * 16, true
+	case "ex":
+		return a.v * em * 0.5, true
+	}
+	return 0, false
+}
+
+func tfAngle(a tfArg) (float64, bool) {
+	switch a.unit {
+	case "", "deg":
+		return a.v, true
+	case "rad":
+		return a.v * 180 / math.Pi, true
+	case "grad":
+		return a.v * 0.9, true
+	case "turn":
+		return a.v * 360, true
+	}
+	return 0, false
+}
+
+// parseTransformOrigin parses CSS transform-origin relative to ref, with
+// em as the element's font size. An empty or invalid value is (ref.x, ref.y),
+// the initial origin of the reference box for SVG elements.
+func parseTransformOrigin(v string, ref box, em float64) (float64, float64) {
+	f := strings.Fields(strings.ToLower(v))
+	if len(f) == 0 || len(f) > 3 {
+		return ref.x, ref.y
+	}
+	parseLen := func(tok string, base float64) (float64, bool) {
+		p := scanner{s: tok}
+		n, ok := p.number()
+		if !ok {
+			return 0, false
+		}
+		var u string
+		if p.eat('%') {
+			u = "%"
+		} else {
+			u = p.unit()
+		}
+		if !p.done() {
+			return 0, false
+		}
+		return tfLength(tfArg{n, u}, base, em)
+	}
+	if len(f) == 3 {
+		if _, ok := parseLen(f[2], 0); !ok || strings.HasSuffix(f[2], "%") {
+			return ref.x, ref.y
+		}
+	}
+	parseX := func(tok string) (float64, bool) {
+		switch tok {
+		case "left":
+			return ref.x, true
+		case "center":
+			return ref.x + ref.w*0.5, true
+		case "right":
+			return ref.x + ref.w, true
+		}
+		l, ok := parseLen(tok, ref.w)
+		return ref.x + l, ok
+	}
+	parseY := func(tok string) (float64, bool) {
+		switch tok {
+		case "top":
+			return ref.y, true
+		case "center":
+			return ref.y + ref.h*0.5, true
+		case "bottom":
+			return ref.y + ref.h, true
+		}
+		l, ok := parseLen(tok, ref.h)
+		return ref.y + l, ok
+	}
+	if len(f) == 1 {
+		if f[0] == "top" || f[0] == "bottom" {
+			oy, _ := parseY(f[0])
+			return ref.x + ref.w*0.5, oy
+		}
+		if ox, ok := parseX(f[0]); ok {
+			return ox, ref.y + ref.h*0.5
+		}
+		return ref.x, ref.y
+	}
+	a, b := f[0], f[1]
+	if (a == "top" || a == "bottom") && (b == "left" || b == "right" || b == "center") ||
+		a == "center" && (b == "left" || b == "right") {
+		a, b = b, a
+	}
+	ox, okX := parseX(a)
+	oy, okY := parseY(b)
+	if !okX || !okY {
+		return ref.x, ref.y
+	}
+	return ox, oy
 }
 
 // scanner reads the numbers, names and separators of attribute values.
@@ -177,6 +377,21 @@ func (p *scanner) skipSep() {
 	if p.eat(',') {
 		p.skipSpace()
 	}
+}
+
+// unit reads an ASCII letter unit suffix after a number, stopping before
+// signs and digits so packed SVG arguments like "5-3" stay separate.
+func (p *scanner) unit() string {
+	start := p.i
+	for p.i < len(p.s) {
+		c := p.s[p.i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			p.i++
+			continue
+		}
+		break
+	}
+	return p.s[start:p.i]
 }
 
 // ident reads a name of letters, digits, hyphens and underscores.

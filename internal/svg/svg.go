@@ -2,15 +2,17 @@
 // icons and pictures of package ui, in Go alone.
 //
 // It draws paths and the basic shapes, groups, nested svg elements, use
-// and symbol elements, transforms, fills and strokes (with joins, caps
-// and dashes) of colors, currentColor and linear and radial gradients,
-// opacity, clip paths and masks, markers, text with the Fonts of the
-// caller, and style sheets of type, class, id and :root selectors
-// joined by descendant and child combinators, with custom properties and
-// prefers-color-scheme media queries. Embedded images, patterns and
-// filters are not drawn: Unsupported lists what a document has that is
-// not. ParseBasic leaves out text, markers and style sheets, so that a
-// program whose SVGs are its own simple icons does not link them.
+// and symbol elements, inline SVG data-URI images, SVG and CSS transforms
+// with transform-origin, fills and strokes (with joins, caps and dashes)
+// of colors, currentColor and linear and radial gradients, opacity, clip
+// paths and masks, markers, text with the Fonts of the caller, and style
+// sheets of type, class, id and :root selectors joined by descendant and
+// child combinators, with custom properties, prefers-color-scheme media
+// queries and settled forwards/both @keyframes animations. External and
+// raster images, patterns and filters are not drawn: Unsupported lists
+// what a document has that is not. ParseBasic leaves out text, markers,
+// inline SVG images and style sheets, so that a program whose SVGs are
+// its own simple icons does not link them.
 package svg
 
 import (
@@ -42,11 +44,12 @@ type Doc struct {
 
 // extras are what Parse does that ParseBasic does not. A program links
 // them only when it calls Parse: each app with native UI parses icons
-// with ParseBasic, and most never draw text or markers from an SVG.
+// with ParseBasic, and most never draw text, markers or inline SVG images.
 type extras struct {
 	text     func(c *compiler, e *elem, st *style) *textNode
 	drawText func(r *renderer, t *textNode, m matrix, dst *layer, alpha float64)
 	markers  func(c *compiler, e *elem, pa *path, st *style, sh *shape) []*node
+	image    func(c *compiler, e *elem, st *style) []*node
 }
 
 // Options are how Draw draws a document.
@@ -71,20 +74,23 @@ func Parse(data []byte) (*Doc, error) {
 	if err != nil {
 		return nil, err
 	}
-	ext := &extras{text: (*compiler).text, drawText: (*renderer).text, markers: (*compiler).markers}
+	ext := &extras{text: (*compiler).text, drawText: (*renderer).text, markers: (*compiler).markers, image: (*compiler).image}
 	rep := &report{}
 	sh := parseSheets(root, rep)
 	cascade(root, sh, false, rep)
-	d := newCompiler(root, rep, ext).doc()
-	if sh.scheme {
+	c := newCompiler(root, rep, ext)
+	d := c.doc()
+	if sh.scheme || c.scheme {
 		cascade(root, sh, true, rep)
-		dark := newCompiler(root, rep, ext).doc()
+		dc := newCompiler(root, rep, ext)
+		dc.dark = true
+		dark := dc.doc()
 		d.dark, d.current = dark.root, d.current || dark.current
 		if d.dark == nil {
 			d.dark = &node{m: identity} // nothing to draw
 		}
 	}
-	reportElems(root, rep)
+	reportElems(root, rep, true)
 	slices.Sort(rep.items)
 	d.unsupported, d.ext = rep.items, ext
 	return d, nil
@@ -115,7 +121,7 @@ func ParseBasic(data []byte) (*Doc, error) {
 		}
 	})
 	d := newCompiler(root, rep, nil).doc()
-	reportElems(root, rep)
+	reportElems(root, rep, false)
 	slices.Sort(rep.items)
 	d.unsupported = rep.items
 	return d, nil
